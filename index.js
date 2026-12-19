@@ -1,19 +1,33 @@
 import express from "express";
 import cors from"cors";
 import 'dotenv/config';
-
+import { connectToMongoDB } from "./src/app/config/db";
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
+const PORT = process.env.PORT || 5000;
 
 app.get("/", (req, res) => {
   res.send("FixMate Backend is Running!");
 });
+const startServer=async()=>{
+  try{
+    const db=await connectToMongoDB();
+    app.locals.db=db;
 
-const PORT = process.env.PORT || 5000;
-
-app.listen(PORT, () => {
+    app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
+  }
+  catch (error) {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+  }
+
+}
+startServer();
+
+
+
