@@ -4,6 +4,7 @@ import 'dotenv/config';
 import { connectToMongoDB } from "./src/app/config/db.js";
 import { auth } from "./src/lib/auth.js";
 import { toNodeHandler } from "better-auth/node";
+import categoryRoutes from "./src/routes/categoryRoutes.js";
 
 const app = express();
 
@@ -20,6 +21,9 @@ const PORT = process.env.PORT || 5000;
 app.get("/", (req, res) => {
   res.send("FixMate Backend is Running!");
 });
+
+app.use("/api/categories", categoryRoutes);
+
 const startServer=async()=>{
   try{
     const db=await connectToMongoDB();
