@@ -1,11 +1,19 @@
 import express from "express";
 import cors from"cors";
 import 'dotenv/config';
-import { connectToMongoDB } from "./src/app/config/db";
+import { connectToMongoDB } from "./src/app/config/db.js";
+import { auth } from "./src/lib/auth.js";
+import { toNodeHandler } from "better-auth/node";
 
 const app = express();
 
-app.use(cors());
+app.use(cors({
+  origin: process.env.FRONTEND_URL,
+  credentials: true,
+}
+));
+app.all("/api/auth/{*authPath}", toNodeHandler(auth));
+
 app.use(express.json());
 const PORT = process.env.PORT || 5000;
 
