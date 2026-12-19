@@ -80,7 +80,10 @@ router.post("/", verifyToken, verifyAdmin, async (req, res, next) => {
 // PATCH: Update category (Admin only)
 router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
   try {
-    if (!ObjectId.isValid(req.params.id)) {
+    const id = Array.isArray(req.params.id)
+  ? req.params.id[0]
+  : req.params.id;
+    if (!ObjectId.isValid(id)) {
       return res.status(400).json({ message: "Invalid category ID" });
     }
 
@@ -102,7 +105,7 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
     }
 
     const result = await categories.updateOne(
-      { _id: new ObjectId(req.params.id) },
+      { _id: new ObjectId(id) },
       { $set: updateData }
     );
 
@@ -119,12 +122,15 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
 // DELETE: Delete category (Admin only)
 router.delete("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
   try {
-    if (!ObjectId.isValid(req.params.id)) {
+    const id = Array.isArray(req.params.id)
+  ? req.params.id[0]
+  : req.params.id;
+    if (!ObjectId.isValid(id)) {
       return res.status(400).json({ message: "Invalid category ID" });
     }
 
     const result = await categories.deleteOne({
-      _id: new ObjectId(req.params.id),
+      _id: new ObjectId(id),
     });
 
     if (!result.deletedCount) {

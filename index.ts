@@ -5,6 +5,7 @@ import { connectToMongoDB } from "./src/app/config/db.js";
 import { auth } from "./src/lib/auth.js";
 import { toNodeHandler } from "better-auth/node";
 import categoryRoutes from "./src/routes/categoryRoutes.js";
+import packageRoutes from "./src/routes/packageRoutes.js";
 
 const app = express();
 
@@ -23,6 +24,8 @@ app.get("/", (req, res) => {
 });
 
 app.use("/api/categories", categoryRoutes);
+
+app.use("/api/packages", packageRoutes);
 
 const startServer=async()=>{
   try{
