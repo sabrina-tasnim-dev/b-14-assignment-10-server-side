@@ -5,7 +5,7 @@ import { db } from "../app/config/db.js";
 import {
   verifyToken,
   verifyAdmin,
-} from "../middleware/authMiddleware.js";
+} from "../middleware/authmiddleware.js";
 
 const router = Router();
 const menuCategories = db.collection("menuCategories");

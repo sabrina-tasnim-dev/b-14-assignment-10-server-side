@@ -7,6 +7,8 @@ import { toNodeHandler } from "better-auth/node";
 import categoryRoutes from "./src/routes/categoryRoutes.js";
 import packageRoutes from "./src/routes/packageRoutes.js";
 import bookingRoutes from "./src/routes/bookingRoutes.js";
+import menuCategoryRoutes from "./src/routes/manuCategoryRoutes.js";
+import reviewRoutes from "./src/routes/reviewRoutes.js";
 
 const app = express();
 
@@ -29,6 +31,9 @@ app.use("/api/categories", categoryRoutes);
 app.use("/api/packages", packageRoutes);
 
 app.use("/api/bookings", bookingRoutes);
+
+app.use("/api/menu-categories", menuCategoryRoutes);
+app.use("/api/reviews", reviewRoutes);
 
 const startServer=async()=>{
   try{
