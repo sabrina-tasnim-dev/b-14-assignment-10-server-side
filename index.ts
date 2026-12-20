@@ -9,6 +9,7 @@ import packageRoutes from "./src/routes/packageRoutes.js";
 import bookingRoutes from "./src/routes/bookingRoutes.js";
 import menuCategoryRoutes from "./src/routes/manuCategoryRoutes.js";
 import reviewRoutes from "./src/routes/reviewRoutes.js";
+import { createIndexes } from "./src/app/config/indexes.js";
 
 const app = express();
 
@@ -39,6 +40,8 @@ const startServer=async()=>{
   try{
     const db=await connectToMongoDB();
     app.locals.db=db;
+
+await createIndexes(db);
 
     app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
