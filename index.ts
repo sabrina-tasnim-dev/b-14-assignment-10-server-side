@@ -10,6 +10,7 @@ import bookingRoutes from "./src/routes/bookingRoutes.js";
 import menuCategoryRoutes from "./src/routes/manuCategoryRoutes.js";
 import reviewRoutes from "./src/routes/reviewRoutes.js";
 import { createIndexes } from "./src/app/config/indexes.js";
+import { errorHandler } from "./src/middleware/errorHandler.js";
 
 const app = express();
 
@@ -53,6 +54,8 @@ await createIndexes(db);
   }
 
 }
+app.use(errorHandler);
+
 startServer();
 
 
