@@ -1,5 +1,4 @@
-
-import { fromNodeHeaders } from "better-auth/node";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { RequestHandler } from "express";
 import { auth } from "../lib/auth.js";
 
@@ -11,24 +10,56 @@ declare global {
   }
 }
 
+const authBaseURL = process.env.BETTER_AUTH_URL;
+if (!authBaseURL) {
+  throw new Error("BETTER_AUTH_URL is missing");
+}
+
+const JWKS = createRemoteJWKSet(
+  new URL("/api/auth/jwks", authBaseURL)
+);
+
 // Verify logged-in user
 export const verifyToken: RequestHandler = async (req, res, next) => {
   try {
-    const session = await auth.api.getSession({
-      headers: fromNodeHeaders(req.headers),
-    });
+   const authHeader = req.headers.authorization;
 
-    if (!session) {
+     if (!authHeader?.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
         message: "Authentication required",
       });
     }
+  const token = authHeader.split(" ")[1];
 
-    req.user = session.user;
+   const { payload } = await jwtVerify(token, JWKS, {
+      issuer: authBaseURL,
+      audience: authBaseURL,
+    });
+
+       const userId =
+      typeof payload.id === "string" ? payload.id : payload.sub;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid token",
+      });
+    }
+    req.user = {
+        ...auth.$Infer.Session.user,
+      id: userId,
+      email: typeof payload.email === "string" ? payload.email : "",
+      name: typeof payload.name === "string" ? payload.name : "",
+      role: typeof payload.role === "string" ? payload.role : undefined,
+    };
+
     next();
-  } catch (error) {
-    next(error);
+  } catch {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired token",
+    });
   }
 };
 
