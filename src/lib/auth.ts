@@ -8,6 +8,10 @@ export const auth = betterAuth({
   baseURL: process.env.BETTER_AUTH_URL,
   secret: process.env.BETTER_AUTH_SECRET,
 
+    trustedOrigins: [
+  "http://localhost:3000",
+  "http://localhost:5000",
+],
   database: mongodbAdapter(db, {
     client,
   }),
@@ -30,15 +34,16 @@ export const auth = betterAuth({
     },
   },
 },
-  plugins: [
-    jwt({
-      jwt: {
-        definePayload: ({ user }) => ({
-          id: user.id,
-          email: user.email,
-          role: user.role,
-        }),
-      },
-    }),
-  ],
+  plugins: [jwt()]
+    // jwt({
+    //   jwt: {
+    //     definePayload: ({ user }) => ({
+    //       id: user.id,
+    //        name: user.name,
+    //       email: user.email,
+    //       role: user.role,
+    //     }),
+    //   },
+    // }),
+  ,
 });

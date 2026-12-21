@@ -1,4 +1,4 @@
-import { authClient } from "./auth-client";
+import { authClient } from "./auth-client.js";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
 

@@ -1,16 +1,25 @@
+
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { RequestHandler } from "express";
-import { auth } from "../lib/auth.js";
+
+interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  image?: string | null;
+  role?: string;
+}
 
 declare global {
   namespace Express {
     interface Request {
-      user?: typeof auth.$Infer.Session.user;
+      user?: AuthUser;
     }
   }
 }
 
 const authBaseURL = process.env.BETTER_AUTH_URL;
+
 if (!authBaseURL) {
   throw new Error("BETTER_AUTH_URL is missing");
 }
@@ -19,26 +28,29 @@ const JWKS = createRemoteJWKSet(
   new URL("/api/auth/jwks", authBaseURL)
 );
 
-// Verify logged-in user
+// Verify JWT token
 export const verifyToken: RequestHandler = async (req, res, next) => {
   try {
-   const authHeader = req.headers.authorization;
+    const authHeader = req.headers.authorization;
 
-     if (!authHeader?.startsWith("Bearer ")) {
+    if (!authHeader?.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
         message: "Authentication required",
       });
     }
-  const token = authHeader.split(" ")[1];
 
-   const { payload } = await jwtVerify(token, JWKS, {
+    const token = authHeader.slice(7);
+
+    const { payload } = await jwtVerify(token, JWKS, {
       issuer: authBaseURL,
       audience: authBaseURL,
     });
 
-       const userId =
-      typeof payload.id === "string" ? payload.id : payload.sub;
+    const userId =
+      typeof payload.id === "string"
+        ? payload.id
+        : payload.sub;
 
     if (!userId) {
       return res.status(401).json({
@@ -46,16 +58,21 @@ export const verifyToken: RequestHandler = async (req, res, next) => {
         message: "Invalid token",
       });
     }
+
     req.user = {
-        ...auth.$Infer.Session.user,
       id: userId,
-      email: typeof payload.email === "string" ? payload.email : "",
-      name: typeof payload.name === "string" ? payload.name : "",
-      role: typeof payload.role === "string" ? payload.role : undefined,
+      email:
+        typeof payload.email === "string" ? payload.email : "",
+      name:
+        typeof payload.name === "string" ? payload.name : "",
+      role:
+        typeof payload.role === "string" ? payload.role : undefined,
     };
 
     next();
-  } catch {
+  } catch (error) {
+    console.error("JWT verification failed:", error);
+
     return res.status(401).json({
       success: false,
       message: "Invalid or expired token",

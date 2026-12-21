@@ -7,11 +7,13 @@ export async function createIndexes(db: Db) {
     { bookingId: 1 },
     {
       unique: true,
-      partialFilterExpression: {
-        bookingId: { $type: "string" },
-      },
     }
   );
+
+await db.collection("jwks").createIndex(
+  { id: 1 },
+  { unique: true }
+);
 
   // Booking: faster customer and package queries
   await db.collection("bookings").createIndex({ customerId: 1 });

@@ -19,9 +19,41 @@ app.use(cors({
   credentials: true,
 }
 ));
-app.all("/api/auth/{*authPath}", toNodeHandler(auth));
-
 app.use(express.json());
+
+app.use("/api/auth/", async (req, res) => {
+  try {
+    console.log("AUTH ROUTE HIT:", req.originalUrl);
+    const response = await auth.handler(
+      
+      new Request(
+        `${process.env.BETTER_AUTH_URL}${req.originalUrl}`,
+        {
+          method: req.method,
+          headers: new Headers(req.headers as Record<string, string>),
+          ...(req.method !== "GET" && req.method !== "HEAD"
+            ? { body: JSON.stringify(req.body ?? {}) }
+            : {}),
+            
+        }
+      )
+    );
+    console.log("BETTER AUTH STATUS:", response.status);
+
+    res.status(response.status);
+
+    response.headers.forEach((value, key) => {
+      res.setHeader(key, value);
+    });
+
+    res.send(Buffer.from(await response.arrayBuffer()));
+  } catch (error) {
+    console.error("Auth handler error:", error);
+    res.status(500).json({ message: "Authentication failed" });
+  }
+});
+
+
 const PORT = process.env.PORT || 5000;
 
 app.get("/", (req, res) => {
