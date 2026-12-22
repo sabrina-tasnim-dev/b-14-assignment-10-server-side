@@ -9,6 +9,7 @@ import packageRoutes from "./src/routes/packageRoutes.js";
 import bookingRoutes from "./src/routes/bookingRoutes.js";
 import menuCategoryRoutes from "./src/routes/manuCategoryRoutes.js";
 import reviewRoutes from "./src/routes/reviewRoutes.js";
+import managerApplicationRoutes from "./src/routes/managerApplicationRoutes.js";
 import { createIndexes } from "./src/app/config/indexes.js";
 import { errorHandler } from "./src/middleware/errorHandler.js";
 
@@ -68,6 +69,8 @@ app.use("/api/bookings", bookingRoutes);
 
 app.use("/api/menu-categories", menuCategoryRoutes);
 app.use("/api/reviews", reviewRoutes);
+
+app.use("/api/manager-applications", managerApplicationRoutes);
 
 const startServer=async()=>{
   try{

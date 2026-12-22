@@ -302,11 +302,34 @@ router.patch("/:id", verifyToken, async (req, res, next) => {
       }
 
       const allowedStatuses = isAdmin
-        ? ["pending", "confirmed", "rejected", "cancelled", "completed"]
-        : ["confirmed", "rejected", "completed"];
+        ? [
+            "pending",
+            "confirmed",
+            "rejected",
+            "cancelled",
+            "completed",
+            "preparation",
+            "in_progress",
+          ]
+        : ["confirmed", "rejected", "completed", "preparation", "in_progress"];
 
       if (!allowedStatuses.includes(status)) {
         return res.status(400).json({ message: "Invalid booking status" });
+      }
+
+      if (isManager) {
+        const managerTransitions: Record<string, string[]> = {
+          pending: ["confirmed", "rejected"],
+          confirmed: ["preparation"],
+          preparation: ["in_progress"],
+          in_progress: ["completed"],
+        };
+
+        if (!managerTransitions[booking.status]?.includes(status)) {
+          return res.status(400).json({
+            message: "Invalid status transition",
+          });
+        }
       }
 
       updateData.status = status;

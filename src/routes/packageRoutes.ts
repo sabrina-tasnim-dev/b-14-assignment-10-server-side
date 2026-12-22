@@ -4,6 +4,7 @@ import { db } from "../app/config/db.js";
 import {
   verifyToken,
   verifyRole,
+  optionalVerifyToken,
 } from "../middleware/authmiddleware.js";
 
 const router = Router();
@@ -13,10 +14,18 @@ const categories = db.collection("categories");
 
 const verifyPackageManager = verifyRole("manager", "admin");
 
-// GET: All packages
-router.get("/", async (_req, res, next) => {
+// GET: All packages (managers only receive their own packages)
+router.get("/", optionalVerifyToken, async (req, res, next) => {
   try {
-    const result = await packages.find().sort({ createdAt: -1 }).toArray();
+    const filter =
+      req.user?.role === "manager"
+        ? { "manager.id": req.user.id }
+        : {};
+
+    const result = await packages
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .toArray();
 
     const data = result.map(({ _id, ...item }) => ({
       id: _id.toString(),
@@ -29,8 +38,8 @@ router.get("/", async (_req, res, next) => {
   }
 });
 
-// GET: Single package
-router.get("/:id", async (req, res, next) => {
+// GET: Single package (managers can only view their own packages)
+router.get("/:id", optionalVerifyToken, async (req, res, next) => {
   try {
     const id = Array.isArray(req.params.id)
       ? req.params.id[0]
@@ -44,6 +53,15 @@ router.get("/:id", async (req, res, next) => {
 
     if (!result) {
       return res.status(404).json({ message: "Package not found" });
+    }
+
+    if (
+      req.user?.role === "manager" &&
+      result.manager?.id !== req.user.id
+    ) {
+      return res.status(403).json({
+        message: "You can only view your own packages",
+      });
     }
 
     const { _id, ...item } = result;
@@ -63,6 +81,12 @@ router.post(
   verifyPackageManager,
   async (req, res, next) => {
     try {
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ message: "Invalid request body" });
+      }
+
       const {
         name,
         description,
@@ -73,7 +97,7 @@ router.post(
         images,
         menuItems,
         isFeatured,
-      } = req.body;
+      } = body;
 
       if (
         typeof name !== "string" ||
@@ -212,6 +236,12 @@ router.patch(
         });
       }
 
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ message: "Invalid request body" });
+      }
+
       const {
         name,
         description,
@@ -222,7 +252,7 @@ router.patch(
         images,
         menuItems,
         isFeatured,
-      } = req.body;
+      } = body;
 
       const updateData: Record<string, unknown> = {};
 
