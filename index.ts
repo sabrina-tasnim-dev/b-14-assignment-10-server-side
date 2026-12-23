@@ -10,8 +10,13 @@ import bookingRoutes from "./src/routes/bookingRoutes.js";
 import menuCategoryRoutes from "./src/routes/manuCategoryRoutes.js";
 import reviewRoutes from "./src/routes/reviewRoutes.js";
 import managerApplicationRoutes from "./src/routes/managerApplicationRoutes.js";
+import userRoutes from "./src/routes/userRoutes.js";
+import paymentRoutes from "./src/routes/paymentRoutes.js";
 import { createIndexes } from "./src/app/config/indexes.js";
 import { errorHandler } from "./src/middleware/errorHandler.js";
+import uploadRoutes from "./src/routes/uploadRoutes.js";
+import aiRoutes from "./src/routes/aiRoutes.js";
+
 
 const app = express();
 
@@ -43,9 +48,27 @@ app.use("/api/auth/", async (req, res) => {
 
     res.status(response.status);
 
+    // A Better Auth response can carry several Set-Cookie headers (session
+    // token + dont_remember expiry + session cleanup). Express' setHeader
+    // replaces the previous value, so copying them one by one silently kept
+    // only the last one and dropped the session cookie itself. Collect them
+    // and write the whole array at once, exactly like better-auth/node does.
+    const setCookies =
+      typeof response.headers.getSetCookie === "function"
+        ? response.headers.getSetCookie()
+        : [];
+
     response.headers.forEach((value, key) => {
+      if (key.toLowerCase() === "set-cookie") {
+        if (setCookies.length === 0) setCookies.push(value);
+        return;
+      }
       res.setHeader(key, value);
     });
+
+    if (setCookies.length > 0) {
+      res.setHeader("Set-Cookie", setCookies);
+    }
 
     res.send(Buffer.from(await response.arrayBuffer()));
   } catch (error) {
@@ -58,7 +81,7 @@ app.use("/api/auth/", async (req, res) => {
 const PORT = process.env.PORT || 5000;
 
 app.get("/", (req, res) => {
-  res.send("FixMate Backend is Running!");
+  res.send("CaterPro Backend is Running!");
 });
 
 app.use("/api/categories", categoryRoutes);
@@ -67,10 +90,18 @@ app.use("/api/packages", packageRoutes);
 
 app.use("/api/bookings", bookingRoutes);
 
+app.use("/api/payments", paymentRoutes);
+
 app.use("/api/menu-categories", menuCategoryRoutes);
 app.use("/api/reviews", reviewRoutes);
 
 app.use("/api/manager-applications", managerApplicationRoutes);
+
+app.use("/api/users", userRoutes);
+
+app.use("/api/uploads", uploadRoutes);
+
+app.use("/api/ai", aiRoutes);
 
 const startServer=async()=>{
   try{

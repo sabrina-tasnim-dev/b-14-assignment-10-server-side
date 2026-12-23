@@ -158,6 +158,7 @@ router.post("/", verifyToken, verifyCustomer, async (req, res, next) => {
         specialRequirements,
       }),
       status: "pending",
+      paymentStatus: "unpaid",
       totalPrice: selectedPackage.pricePerPerson * guestCount,
       createdAt: now,
       updatedAt: now,

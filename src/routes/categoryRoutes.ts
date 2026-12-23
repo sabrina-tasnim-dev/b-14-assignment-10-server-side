@@ -54,16 +54,21 @@ router.get("/:id", async (req, res, next) => {
 // POST: Create category (Admin only)
 router.post("/", verifyToken, verifyAdmin, async (req, res, next) => {
   try {
-    const { name, slug, description } = req.body;
+    const { name, slug, description, image } = req.body;
 
     if (!name || typeof name !== "string" || !name.trim()) {
       return res.status(400).json({ message: "Category name is required" });
+    }
+
+    if (image !== undefined && typeof image !== "string") {
+      return res.status(400).json({ message: "Invalid image" });
     }
 
     const category = {
       name: name.trim(),
       ...(slug && { slug }),
       ...(description && { description }),
+      ...(image && { image }),
     };
 
     const result = await categories.insertOne(category);
@@ -87,7 +92,7 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
       return res.status(400).json({ message: "Invalid category ID" });
     }
 
-    const { name, slug, description } = req.body;
+    const { name, slug, description, image } = req.body;
     const updateData: Record<string, string> = {};
 
     if (name !== undefined) {
@@ -99,6 +104,13 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
 
     if (slug !== undefined) updateData.slug = slug;
     if (description !== undefined) updateData.description = description;
+
+    if (image !== undefined) {
+      if (typeof image !== "string") {
+        return res.status(400).json({ message: "Invalid image" });
+      }
+      updateData.image = image;
+    }
 
     if (Object.keys(updateData).length === 0) {
       return res.status(400).json({ message: "No valid fields to update" });
