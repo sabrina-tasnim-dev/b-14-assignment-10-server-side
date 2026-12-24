@@ -2,6 +2,7 @@ import { betterAuth } from "better-auth";
 import { client, db } from "../app/config/db.js";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
+import { TRUSTED_ORIGINS } from "./allowedOrigins.js";
 
 
 // Cookie protocol for this deployment. Better Auth decides both the cookie
@@ -36,10 +37,10 @@ export const auth = betterAuth({
     },
   },
 
-trustedOrigins: [
-  "http://localhost:3000",
-  "https://b-14-assignment-10-client-side.vercel.app"
-],
+  // Exact production origin, this project's Vercel preview wildcard
+  // (https://b-14-assignment-10-client-side-*.vercel.app) and localhost.
+  // Origin/CSRF protection stays enabled — never `*` or bare `*.vercel.app`.
+  trustedOrigins: TRUSTED_ORIGINS,
   database: mongodbAdapter(db, {
     client,
   }),

@@ -1,6 +1,7 @@
 import express from "express";
 import cors from"cors";
 import 'dotenv/config';
+import { isAllowedOrigin } from "./src/lib/allowedOrigins.js";
 import { connectToMongoDB } from "./src/app/config/db.js";
 import { auth } from "./src/lib/auth.js";
 import { toNodeHandler } from "better-auth/node";
@@ -20,8 +21,14 @@ import aiRoutes from "./src/routes/aiRoutes.js";
 
 const app = express();
 
+// Strict allowlist: exact production origin (FRONTEND_URL), this project's
+// Vercel preview origins (anchored pattern), and localhost. Only a validated
+// origin is reflected in Access-Control-Allow-Origin; any other origin gets
+// no CORS grant at all. Never `*`, never bare `*.vercel.app`.
 app.use(cors({
-  origin: process.env.FRONTEND_URL,
+  origin: (origin, callback) => {
+    callback(null, isAllowedOrigin(origin) ? origin : false);
+  },
   credentials: true,
 }
 ));
