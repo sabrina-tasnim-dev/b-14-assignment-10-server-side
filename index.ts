@@ -124,5 +124,14 @@ app.use(errorHandler);
 
 startServer();
 
+// Vercel (@vercel/node) needs the Express app as the module handler. Without
+// a default export it looks for one captured via `app.listen()` during import,
+// but listen only runs inside async `startServer()` after MongoDB connects —
+// so the runtime never obtains a handler and every request fails with
+// FUNCTION_INVOCATION_FAILED (production-only; local `tsx`/`nodemon` still
+// binds via listen). The default export makes the handler available
+// synchronously regardless of listen timing.
+export default app;
+
 
 
