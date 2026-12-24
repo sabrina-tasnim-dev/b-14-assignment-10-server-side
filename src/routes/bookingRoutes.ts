@@ -137,6 +137,11 @@ router.post("/", verifyToken, verifyCustomer, async (req, res, next) => {
       return res.status(404).json({ message: "Package not found" });
     }
 
+    // Drafts are unpublished: customers must not be able to book them.
+    if (selectedPackage.status === "draft") {
+      return res.status(404).json({ message: "Package not found" });
+    }
+
     if (
       selectedPackage.minimumGuests &&
       guestCount < selectedPackage.minimumGuests

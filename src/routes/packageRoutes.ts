@@ -14,13 +14,46 @@ const categories = db.collection("categories");
 
 const verifyPackageManager = verifyRole("manager", "admin");
 
-// GET: All packages (managers only receive their own packages)
+const PACKAGE_STATUSES = ["draft", "published"] as const;
+type PackageStatus = (typeof PACKAGE_STATUSES)[number];
+
+// Documents written before status existed are treated as published so the
+// existing public catalogue stays visible. Drafts are hidden from everyone
+// except admins and the owning manager.
+const PUBLIC_PACKAGE_FILTER = { status: { $ne: "draft" } };
+
+const isPackageStatus = (value: unknown): value is PackageStatus =>
+  typeof value === "string" &&
+  (PACKAGE_STATUSES as readonly string[]).includes(value);
+
+const canSeeDraft = (
+  pkg: unknown,
+  user?: { id: string; role?: string }
+): boolean => {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  if (user.role !== "manager") return false;
+
+  const managerId = (pkg as { manager?: { id?: string } } | null)?.manager?.id;
+
+  return typeof managerId === "string" && managerId === user.id;
+};
+
+// GET: All packages (managers only receive their own packages;
+// drafts are visible to admins and the owning manager only)
 router.get("/", optionalVerifyToken, async (req, res, next) => {
   try {
-    const filter =
-      req.user?.role === "manager"
-        ? { "manager.id": req.user.id }
-        : {};
+    const role = req.user?.role;
+
+    let filter: Record<string, unknown>;
+
+    if (role === "manager") {
+      filter = { "manager.id": req.user!.id };
+    } else if (role === "admin") {
+      filter = {};
+    } else {
+      filter = PUBLIC_PACKAGE_FILTER;
+    }
 
     const result = await packages
       .find(filter)
@@ -52,6 +85,12 @@ router.get("/:id", optionalVerifyToken, async (req, res, next) => {
     const result = await packages.findOne({ _id: new ObjectId(id) });
 
     if (!result) {
+      return res.status(404).json({ message: "Package not found" });
+    }
+
+    // Drafts never leak: anyone who is not an admin or the owning manager
+    // gets the same 404 as a package that does not exist.
+    if (result.status === "draft" && !canSeeDraft(result, req.user)) {
       return res.status(404).json({ message: "Package not found" });
     }
 
@@ -97,6 +136,7 @@ router.post(
         images,
         menuItems,
         isFeatured,
+        status,
       } = body;
 
       if (
@@ -112,6 +152,12 @@ router.post(
       ) {
         return res.status(400).json({
           message: "Please provide valid package information",
+        });
+      }
+
+      if (status !== undefined && !isPackageStatus(status)) {
+        return res.status(400).json({
+          message: "Status must be 'draft' or 'published'",
         });
       }
 
@@ -179,6 +225,9 @@ router.post(
         ...(images !== undefined && { images }),
         ...(menuItems !== undefined && { menuItems }),
         ...(isFeatured !== undefined && { isFeatured }),
+        // Callers that do not send a status keep the published behaviour
+        // that already exists in production data.
+        status: status ?? "published",
         manager: {
           id: req.user!.id,
           name: req.user!.name,
@@ -252,6 +301,7 @@ router.patch(
         images,
         menuItems,
         isFeatured,
+        status,
       } = body;
 
       const updateData: Record<string, unknown> = {};
@@ -336,6 +386,15 @@ router.patch(
           return res.status(400).json({ message: "Invalid featured status" });
         }
         updateData.isFeatured = isFeatured;
+      }
+
+      if (status !== undefined) {
+        if (!isPackageStatus(status)) {
+          return res.status(400).json({
+            message: "Status must be 'draft' or 'published'",
+          });
+        }
+        updateData.status = status;
       }
 
       if (Object.keys(updateData).length === 0) {
