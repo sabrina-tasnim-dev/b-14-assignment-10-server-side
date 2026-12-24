@@ -116,28 +116,31 @@ const startServer=async()=>{
     app.locals.db=db;
 
 await createIndexes(db);
-
-    app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
   }
   catch (error) {
     console.error("Server startup failed:", error);
-    process.exit(1);
   }
 
 }
 app.use(errorHandler);
 
+// Bind the HTTP server during module import. The Vercel Node runtime only
+// obtains a handler from an http.Server created via app.listen() while the
+// module is being imported, so doing this inside async startServer() meant
+// no handler existed until MongoDB connected. Requests arriving during a
+// slow/failed connection then stayed unresolved until the 30s server-
+// selection timeout triggered process.exit(1), which failed every in-flight
+// invocation with FUNCTION_INVOCATION_FAILED (production-only; local
+// tsx/nodemon worked because listen just bound the port). Binding here makes
+// the handler available synchronously, before any database work.
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
+
 startServer();
 
-// Vercel (@vercel/node) needs the Express app as the module handler. Without
-// a default export it looks for one captured via `app.listen()` during import,
-// but listen only runs inside async `startServer()` after MongoDB connects —
-// so the runtime never obtains a handler and every request fails with
-// FUNCTION_INVOCATION_FAILED (production-only; local `tsx`/`nodemon` still
-// binds via listen). The default export makes the handler available
-// synchronously regardless of listen timing.
+// Kept as well: runtimes that accept a default export use the Express app
+// directly instead of the captured server.
 export default app;
 
 
