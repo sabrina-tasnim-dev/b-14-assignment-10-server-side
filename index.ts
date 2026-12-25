@@ -35,6 +35,21 @@ app.use(cors({
 ));
 app.use(express.json());
 
+// Every /api route shares the single MongoClient from src/app/config/db.ts.
+// A failed connect() leaves that client's topology closed for the rest of the
+// function instance's life, which made get-session and sign-in answer
+// 500 FAILED_TO_GET_SESSION after one transient MongoDB hiccup. Reconnect
+// before handling an API request; while the pool is healthy this returns
+// immediately (connect() is a no-op on an already connected client).
+app.use("/api", async (_req, _res, next) => {
+  try {
+    await connectToMongoDB();
+  } catch (error) {
+    console.error("MongoDB is not reachable:", error);
+  }
+  next();
+});
+
 app.use("/api/auth/", async (req, res) => {
   try {
     console.log("AUTH ROUTE HIT:", req.originalUrl);
