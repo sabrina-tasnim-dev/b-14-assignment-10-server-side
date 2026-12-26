@@ -25,6 +25,61 @@ const isDuplicateKeyError = (error: unknown) =>
   "code" in error &&
   error.code === 11000;
 
+// applicantId is stored as a string, but older documents may hold an
+// ObjectId. Accept both so approval always targets the recorded applicant.
+const toApplicantObjectId = (value: unknown): ObjectId | null => {
+  if (value instanceof ObjectId) return value;
+  if (typeof value === "string" && ObjectId.isValid(value)) {
+    return new ObjectId(value);
+  }
+  return null;
+};
+
+const applicantExists = async (value: unknown): Promise<boolean> => {
+  const applicantObjectId = toApplicantObjectId(value);
+  if (!applicantObjectId) return false;
+
+  const applicant = await users.findOne(
+    { _id: applicantObjectId },
+    { projection: { _id: 1 } }
+  );
+
+  return applicant !== null;
+};
+
+// Put a failed approval back into "pending" so an admin can retry it.
+const restorePendingReview = (applicationId: ObjectId, now: string) =>
+  managerApplications.updateOne(
+    { _id: applicationId },
+    {
+      $set: { status: "pending", updatedAt: now },
+      $unset: { reviewNote: "", reviewedBy: "", reviewedAt: "" },
+    }
+  );
+
+// Promote the recorded applicant to "manager". Admins are never modified and
+// an applicant who is already a manager is left untouched, so re-running this
+// is idempotent and can repair an approval whose role write never landed.
+// Returns false when the applicant account cannot be found.
+const promoteApplicant = async (value: unknown): Promise<boolean> => {
+  const applicantId = toApplicantObjectId(value);
+  if (!applicantId) return false;
+
+  const applicant = await users.findOne({ _id: applicantId });
+  if (!applicant) return false;
+
+  if (applicant.role === "admin" || applicant.role === "manager") {
+    return true;
+  }
+
+  const result = await users.updateOne(
+    { _id: applicantId, role: { $ne: "admin" } },
+    { $set: { role: "manager", updatedAt: new Date() } }
+  );
+
+  return result.matchedCount > 0;
+};
+
 // POST: Submit a manager application (Customer only)
 router.post("/", verifyToken, verifyCustomer, async (req, res, next) => {
   try {
@@ -129,12 +184,17 @@ router.get("/", verifyToken, verifyAdmin, async (req, res, next) => {
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.json({
-      data: result.map(({ _id, ...application }) => ({
+    // Flag applications whose applicant account no longer exists so the
+    // admin can see why approving them will fail.
+    const data = await Promise.all(
+      result.map(async ({ _id, ...application }) => ({
         id: _id.toString(),
         ...application,
-      })),
-    });
+        applicantExists: await applicantExists(application.applicantId),
+      }))
+    );
+
+    res.json({ data });
   } catch (error) {
     next(error);
   }
@@ -160,7 +220,11 @@ router.get("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
     const { _id, ...data } = application;
 
     res.json({
-      data: { id: _id.toString(), ...data },
+      data: {
+        id: _id.toString(),
+        ...data,
+        applicantExists: await applicantExists(application.applicantId),
+      },
     });
   } catch (error) {
     next(error);
@@ -209,6 +273,43 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
       return res.status(404).json({ message: "Manager application not found" });
     }
 
+    // Idempotent: repeating the same decision returns the stored result and
+    // never changes any other user, so no duplicate promotion can happen.
+    if (existing.status === status) {
+      if (status === "approved") {
+        // An approval can be recorded before the applicant's role write lands
+        // (e.g. the rollback failed too). Re-running the idempotent promotion
+        // repairs the role so a retried approval still promotes the applicant.
+        let promoted = false;
+
+        try {
+          promoted = await promoteApplicant(existing.applicantId);
+        } catch (promotionError) {
+          await restorePendingReview(applicationId, now);
+
+          return next(promotionError);
+        }
+
+        if (!promoted) {
+          await restorePendingReview(applicationId, now);
+
+          return res.status(404).json({
+            message: "Applicant account not found; approval was not completed",
+          });
+        }
+      }
+
+      const { _id, ...data } = existing;
+
+      return res.json({
+        data: { id: _id.toString(), ...data },
+        message:
+          status === "approved"
+            ? "Manager application approved"
+            : "Manager application rejected",
+      });
+    }
+
     // Only a pending application can be reviewed; this filter also
     // prevents two admins from reviewing the same application.
     const reviewResult = await managerApplications.updateOne(
@@ -233,39 +334,22 @@ router.patch("/:id", verifyToken, verifyAdmin, async (req, res, next) => {
     }
 
     if (status === "approved") {
-      const applicantId = existing.applicantId;
       let promoted = false;
 
-      if (typeof applicantId === "string" && ObjectId.isValid(applicantId)) {
-        try {
-          const userResult = await users.updateOne(
-            { _id: new ObjectId(applicantId) },
-            { $set: { role: "manager", updatedAt: new Date() } }
-          );
+      try {
+        // Promote exactly the applicant recorded on this application.
+        // Admins are never demoted; a missing applicant returns false.
+        promoted = await promoteApplicant(existing.applicantId);
+      } catch (promotionError) {
+        await restorePendingReview(applicationId, now);
 
-          promoted = userResult.matchedCount > 0;
-        } catch (promotionError) {
-          await managerApplications.updateOne(
-            { _id: applicationId },
-            {
-              $set: { status: "pending", updatedAt: now },
-              $unset: { reviewNote: "", reviewedBy: "", reviewedAt: "" },
-            }
-          );
-
-          return next(promotionError);
-        }
+        return next(promotionError);
       }
 
       if (!promoted) {
-        // Roll the approval back so the application stays reviewable.
-        await managerApplications.updateOne(
-          { _id: applicationId },
-          {
-            $set: { status: "pending", updatedAt: now },
-            $unset: { reviewNote: "", reviewedBy: "", reviewedAt: "" },
-          }
-        );
+        // The applicant is missing or was deleted: roll the approval back so
+        // no user role changes and the application stays reviewable.
+        await restorePendingReview(applicationId, now);
 
         return res.status(404).json({
           message: "Applicant account not found; approval was not completed",
