@@ -84,13 +84,29 @@ router.post("/", verifyToken, verifyCustomer, async (req, res, next) => {
     const booking = await bookings.findOne({
       _id: new ObjectId(bookingId),
       customerId,
-      packageId,
-      status: "completed",
     });
 
     if (!booking) {
       return res.status(403).json({
-        message: "You can only review your own completed bookings",
+        message: "You can only review your own bookings",
+      });
+    }
+
+    if (booking.packageId !== packageId) {
+      return res.status(400).json({
+        message: "packageId does not match the booking",
+      });
+    }
+
+    if (booking.status !== "completed") {
+      return res.status(403).json({
+        message: "You can only review bookings with a completed event",
+      });
+    }
+
+    if (booking.paymentStatus !== "paid") {
+      return res.status(403).json({
+        message: "You can only review bookings after the payment is completed",
       });
     }
 
@@ -111,7 +127,23 @@ router.post("/", verifyToken, verifyCustomer, async (req, res, next) => {
       createdAt: new Date().toISOString(),
     };
 
-    const result = await reviews.insertOne(review);
+    let result;
+    try {
+      result = await reviews.insertOne(review);
+    } catch (error) {
+      // Unique index on bookingId: a concurrent request already created it.
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error as { code?: number }).code === 11000
+      ) {
+        return res.status(409).json({
+          message: "You have already reviewed this booking",
+        });
+      }
+      throw error;
+    }
 
     res.status(201).json({
       data: { id: result.insertedId.toString(), ...review },
