@@ -18,7 +18,7 @@ import { errorHandler } from "./src/middleware/errorHandler.js";
 import uploadRoutes from "./src/routes/uploadRoutes.js";
 import aiRoutes from "./src/routes/aiRoutes.js";
 import setupRoutes from "./src/routes/setupRoutes.js";
-
+import dashboardRoutes from "./src/routes/dashboardRoutes.js";
 
 const app = express();
 
@@ -127,6 +127,8 @@ app.use("/api/uploads", uploadRoutes);
 app.use("/api/ai", aiRoutes);
 
 app.use("/api/setup", setupRoutes);
+
+app.use("/api/dashboard", dashboardRoutes);
 
 const startServer=async()=>{
   try{
