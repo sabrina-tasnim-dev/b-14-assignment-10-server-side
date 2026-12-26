@@ -194,6 +194,7 @@ const packageDocuments = packageObjectIds.length
   }
 });
 
+
 router.get("/analytics", verifyToken, async (req, res) => {
   try {
     const role = req.user!.role;
@@ -203,182 +204,317 @@ router.get("/analytics", verifyToken, async (req, res) => {
       return res.status(403).json({ message: "Access denied" });
     }
 
-    // Admin sees all packages; manager sees only their own packages.
-    const packageFilter =
-      role === "admin" ? {} : { "manager.id": managerId };
-
-    const packageDocuments = await packages
-      .find(packageFilter)
-      .project({ name: 1, manager: 1 })
-      .toArray();
-
-    const packageMap = new Map(
-      packageDocuments.map((item) => [
-        item._id.toString(),
-        {
-          name: item.name || "Unnamed Package",
-          managerId: item.manager?.id || "unknown",
-          managerName: item.manager?.name || "Unknown Manager",
-        },
-      ]),
-    );
+    // Restrict manager analytics to their own packages.
+    const packageDocuments =
+      role === "manager"
+        ? await packages
+            .find({ "manager.id": managerId })
+            .project({ _id: 1 })
+            .toArray()
+        : [];
 
     const packageIds = packageDocuments.map((item) =>
-      item._id.toString(),
+      item._id.toString()
     );
 
-    const bookingFilter =
-      role === "admin"
-        ? {}
-        : { packageId: { $in: packageIds } };
+    const bookingMatch =
+      role === "manager"
+        ? { packageId: { $in: packageIds } }
+        : {};
 
-    const bookingDocuments = await bookings
-      .find(bookingFilter)
-      .toArray();
+    // Shared lookup: match paid payments to their bookings.
+    // For managers, include only bookings from their packages.
+    const paymentLookup = {
+      $lookup: {
+        from: "bookings",
+        let: {
+          paymentBookingId: "$bookingId",
+        },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $eq: [
+                  "$_id",
+                  {
+                    $convert: {
+                      input: "$$paymentBookingId",
+                      to: "objectId",
+                      onError: null,
+                      onNull: null,
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          ...(role === "manager"
+            ? [{ $match: bookingMatch }]
+            : []),
+        ],
+        as: "booking",
+      },
+    };
 
-    const bookingIds = bookingDocuments.map((item) =>
-      item._id.toString(),
-    );
-
-    // Only validated paid transactions count as revenue.
-    const paidPayments = bookingIds.length
-      ? await payments
-          .find({
-            status: "paid",
-            bookingId: { $in: bookingIds },
-          })
-          .toArray()
-      : [];
+    const paymentScopeStages = [
+      { $match: { status: "paid" } },
+      paymentLookup,
+      { $unwind: "$booking" },
+    ];
 
     // 1. Monthly Revenue
-    const monthlyRevenueMap = new Map<
-      string,
-      { revenue: number; transactions: number }
-    >();
+    const monthlyRevenue = await payments
+      .aggregate([
+        ...paymentScopeStages,
+        {
+          $addFields: {
+            paidDate: {
+              $convert: {
+                input: { $ifNull: ["$paidAt", "$createdAt"] },
+                to: "date",
+                onError: null,
+                onNull: null,
+              },
+            },
+            numericAmount: {
+              $convert: {
+                input: "$amount",
+                to: "double",
+                onError: 0,
+                onNull: 0,
+              },
+            },
+          },
+        },
+        { $match: { paidDate: { $ne: null } } },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: "%Y-%m",
+                date: "$paidDate",
+              },
+            },
+            revenue: { $sum: "$numericAmount" },
+            transactions: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            month: "$_id",
+            revenue: 1,
+            transactions: 1,
+          },
+        },
+        { $sort: { month: 1 } },
+      ])
+      .toArray();
 
-    for (const payment of paidPayments) {
-      const paidDate = new Date(
-        payment.paidAt || payment.createdAt,
-      );
+    // Total validated paid revenue and transactions.
+    const paidSummary = await payments
+      .aggregate([
+        ...paymentScopeStages,
+        {
+          $group: {
+            _id: null,
+            totalRevenue: {
+              $sum: {
+                $convert: {
+                  input: "$amount",
+                  to: "double",
+                  onError: 0,
+                  onNull: 0,
+                },
+              },
+            },
+            totalPaidTransactions: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray();
 
-      if (Number.isNaN(paidDate.getTime())) continue;
-
-      const month = paidDate.toISOString().slice(0, 7);
-      const current = monthlyRevenueMap.get(month) || {
-        revenue: 0,
-        transactions: 0,
-      };
-
-      current.revenue += Number(payment.amount) || 0;
-      current.transactions += 1;
-      monthlyRevenueMap.set(month, current);
-    }
-
-    const monthlyRevenue = Array.from(
-      monthlyRevenueMap,
-      ([month, values]) => ({ month, ...values }),
-    ).sort((a, b) => a.month.localeCompare(b.month));
+    const totalRevenue = paidSummary[0]?.totalRevenue ?? 0;
+    const totalPaidTransactions =
+      paidSummary[0]?.totalPaidTransactions ?? 0;
 
     // 2. Booking Status Distribution
-    const statusMap = new Map<string, number>();
-
-    for (const booking of bookingDocuments) {
-      const status = booking.status || "unknown";
-      statusMap.set(status, (statusMap.get(status) || 0) + 1);
-    }
-
-    const bookingStatusDistribution = Array.from(
-      statusMap,
-      ([status, count]) => ({ status, count }),
-    ).sort((a, b) => b.count - a.count);
+    const bookingStatusDistribution = await bookings
+      .aggregate([
+        { $match: bookingMatch },
+        {
+          $group: {
+            _id: { $ifNull: ["$status", "unknown"] },
+            count: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            status: "$_id",
+            count: 1,
+          },
+        },
+        { $sort: { count: -1 } },
+      ])
+      .toArray();
 
     // 3. Most Popular Packages
-    const popularPackageMap = new Map<
-      string,
-      { packageId: string; packageName: string; totalBookings: number }
-    >();
-
-    for (const booking of bookingDocuments) {
-      const packageId = booking.packageId;
-      const packageInfo = packageMap.get(packageId);
-
-      if (!packageInfo) continue;
-
-      const current = popularPackageMap.get(packageId) || {
-        packageId,
-        packageName: packageInfo.name,
-        totalBookings: 0,
-      };
-
-      current.totalBookings += 1;
-      popularPackageMap.set(packageId, current);
-    }
-
-    const popularPackages = Array.from(
-      popularPackageMap.values(),
-    ).sort((a, b) => b.totalBookings - a.totalBookings);
+    const popularPackages = await bookings
+      .aggregate([
+        { $match: bookingMatch },
+        {
+          $group: {
+            _id: "$packageId",
+            totalBookings: { $sum: 1 },
+          },
+        },
+        {
+          $addFields: {
+            packageObjectId: {
+              $convert: {
+                input: "$_id",
+                to: "objectId",
+                onError: null,
+                onNull: null,
+              },
+            },
+          },
+        },
+        {
+          $lookup: {
+            from: "packages",
+            localField: "packageObjectId",
+            foreignField: "_id",
+            as: "package",
+          },
+        },
+        { $unwind: "$package" },
+        {
+          $project: {
+            _id: 0,
+            packageId: "$_id",
+            packageName: {
+              $ifNull: ["$package.name", "Unnamed Package"],
+            },
+            totalBookings: 1,
+          },
+        },
+        { $sort: { totalBookings: -1 } },
+        { $limit: 10 },
+      ])
+      .toArray();
 
     // 4. Manager-wise Total Bookings
-    const managerBookingMap = new Map<
-      string,
-      { managerId: string; managerName: string; totalBookings: number }
-    >();
-
-    for (const booking of bookingDocuments) {
-      const packageInfo = packageMap.get(booking.packageId);
-      if (!packageInfo) continue;
-
-      const current = managerBookingMap.get(packageInfo.managerId) || {
-        managerId: packageInfo.managerId,
-        managerName: packageInfo.managerName,
-        totalBookings: 0,
-      };
-
-      current.totalBookings += 1;
-      managerBookingMap.set(packageInfo.managerId, current);
-    }
-
-    const managerWiseTotalBookings = Array.from(
-      managerBookingMap.values(),
-    ).sort((a, b) => b.totalBookings - a.totalBookings);
+    const managerWiseTotalBookings = await bookings
+      .aggregate([
+        { $match: bookingMatch },
+        {
+          $addFields: {
+            packageObjectId: {
+              $convert: {
+                input: "$packageId",
+                to: "objectId",
+                onError: null,
+                onNull: null,
+              },
+            },
+          },
+        },
+        {
+          $lookup: {
+            from: "packages",
+            localField: "packageObjectId",
+            foreignField: "_id",
+            as: "package",
+          },
+        },
+        { $unwind: "$package" },
+        {
+          $group: {
+            _id: "$package.manager.id",
+            managerName: {
+              $first: {
+                $ifNull: [
+                  "$package.manager.name",
+                  "Unknown Manager",
+                ],
+              },
+            },
+            totalBookings: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            managerId: "$_id",
+            managerName: 1,
+            totalBookings: 1,
+          },
+        },
+        { $sort: { totalBookings: -1 } },
+      ])
+      .toArray();
 
     // 5. Completed Bookings Awaiting Payment
-    const completedBookingsAwaitingPayment = bookingDocuments.filter(
-      (booking) =>
-        booking.status === "completed" &&
-        booking.paymentStatus !== "paid",
-    ).length;
+    const awaitingPaymentResult = await bookings
+      .aggregate([
+        {
+          $match: {
+            ...bookingMatch,
+            status: "completed",
+            paymentStatus: { $ne: "paid" },
+          },
+        },
+        { $count: "count" },
+      ])
+      .toArray();
 
-    const totalRevenue = paidPayments.reduce(
-      (sum, payment) => sum + (Number(payment.amount) || 0),
-      0,
-    );
+    const completedBookingsAwaitingPayment =
+      awaitingPaymentResult[0]?.count ?? 0;
 
     // 6. Admin Platform-wide Statistics
     let platformStats = null;
 
     if (role === "admin") {
       const [
-        totalCustomers,
-        totalManagers,
-        totalPackages,
-        totalBookings,
-        totalCompletedBookings,
+        customerCount,
+        managerCount,
+        packageCount,
+        bookingCount,
+        completedCount,
       ] = await Promise.all([
-        users.countDocuments({ role: "customer" }),
-        users.countDocuments({ role: "manager" }),
-        packages.countDocuments({}),
-        bookings.countDocuments({}),
-        bookings.countDocuments({ status: "completed" }),
+        users.aggregate([
+          { $match: { role: "customer" } },
+          { $count: "count" },
+        ]).toArray(),
+
+        users.aggregate([
+          { $match: { role: "manager" } },
+          { $count: "count" },
+        ]).toArray(),
+
+        packages.aggregate([
+          { $count: "count" },
+        ]).toArray(),
+
+        bookings.aggregate([
+          { $count: "count" },
+        ]).toArray(),
+
+        bookings.aggregate([
+          { $match: { status: "completed" } },
+          { $count: "count" },
+        ]).toArray(),
       ]);
 
       platformStats = {
-        totalCustomers,
-        totalManagers,
-        totalPackages,
-        totalBookings,
-        totalCompletedBookings,
-        totalPaidTransactions: paidPayments.length,
+        totalCustomers: customerCount[0]?.count ?? 0,
+        totalManagers: managerCount[0]?.count ?? 0,
+        totalPackages: packageCount[0]?.count ?? 0,
+        totalBookings: bookingCount[0]?.count ?? 0,
+        totalCompletedBookings: completedCount[0]?.count ?? 0,
+        totalPaidTransactions,
         totalRevenue,
       };
     }
@@ -401,5 +537,6 @@ router.get("/analytics", verifyToken, async (req, res) => {
     });
   }
 });
+
 
 export default router;
