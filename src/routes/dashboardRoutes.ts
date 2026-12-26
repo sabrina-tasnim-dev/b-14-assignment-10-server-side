@@ -194,4 +194,212 @@ const packageDocuments = packageObjectIds.length
   }
 });
 
+router.get("/analytics", verifyToken, async (req, res) => {
+  try {
+    const role = req.user!.role;
+    const managerId = req.user!.id;
+
+    if (role !== "admin" && role !== "manager") {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    // Admin sees all packages; manager sees only their own packages.
+    const packageFilter =
+      role === "admin" ? {} : { "manager.id": managerId };
+
+    const packageDocuments = await packages
+      .find(packageFilter)
+      .project({ name: 1, manager: 1 })
+      .toArray();
+
+    const packageMap = new Map(
+      packageDocuments.map((item) => [
+        item._id.toString(),
+        {
+          name: item.name || "Unnamed Package",
+          managerId: item.manager?.id || "unknown",
+          managerName: item.manager?.name || "Unknown Manager",
+        },
+      ]),
+    );
+
+    const packageIds = packageDocuments.map((item) =>
+      item._id.toString(),
+    );
+
+    const bookingFilter =
+      role === "admin"
+        ? {}
+        : { packageId: { $in: packageIds } };
+
+    const bookingDocuments = await bookings
+      .find(bookingFilter)
+      .toArray();
+
+    const bookingIds = bookingDocuments.map((item) =>
+      item._id.toString(),
+    );
+
+    // Only validated paid transactions count as revenue.
+    const paidPayments = bookingIds.length
+      ? await payments
+          .find({
+            status: "paid",
+            bookingId: { $in: bookingIds },
+          })
+          .toArray()
+      : [];
+
+    // 1. Monthly Revenue
+    const monthlyRevenueMap = new Map<
+      string,
+      { revenue: number; transactions: number }
+    >();
+
+    for (const payment of paidPayments) {
+      const paidDate = new Date(
+        payment.paidAt || payment.createdAt,
+      );
+
+      if (Number.isNaN(paidDate.getTime())) continue;
+
+      const month = paidDate.toISOString().slice(0, 7);
+      const current = monthlyRevenueMap.get(month) || {
+        revenue: 0,
+        transactions: 0,
+      };
+
+      current.revenue += Number(payment.amount) || 0;
+      current.transactions += 1;
+      monthlyRevenueMap.set(month, current);
+    }
+
+    const monthlyRevenue = Array.from(
+      monthlyRevenueMap,
+      ([month, values]) => ({ month, ...values }),
+    ).sort((a, b) => a.month.localeCompare(b.month));
+
+    // 2. Booking Status Distribution
+    const statusMap = new Map<string, number>();
+
+    for (const booking of bookingDocuments) {
+      const status = booking.status || "unknown";
+      statusMap.set(status, (statusMap.get(status) || 0) + 1);
+    }
+
+    const bookingStatusDistribution = Array.from(
+      statusMap,
+      ([status, count]) => ({ status, count }),
+    ).sort((a, b) => b.count - a.count);
+
+    // 3. Most Popular Packages
+    const popularPackageMap = new Map<
+      string,
+      { packageId: string; packageName: string; totalBookings: number }
+    >();
+
+    for (const booking of bookingDocuments) {
+      const packageId = booking.packageId;
+      const packageInfo = packageMap.get(packageId);
+
+      if (!packageInfo) continue;
+
+      const current = popularPackageMap.get(packageId) || {
+        packageId,
+        packageName: packageInfo.name,
+        totalBookings: 0,
+      };
+
+      current.totalBookings += 1;
+      popularPackageMap.set(packageId, current);
+    }
+
+    const popularPackages = Array.from(
+      popularPackageMap.values(),
+    ).sort((a, b) => b.totalBookings - a.totalBookings);
+
+    // 4. Manager-wise Total Bookings
+    const managerBookingMap = new Map<
+      string,
+      { managerId: string; managerName: string; totalBookings: number }
+    >();
+
+    for (const booking of bookingDocuments) {
+      const packageInfo = packageMap.get(booking.packageId);
+      if (!packageInfo) continue;
+
+      const current = managerBookingMap.get(packageInfo.managerId) || {
+        managerId: packageInfo.managerId,
+        managerName: packageInfo.managerName,
+        totalBookings: 0,
+      };
+
+      current.totalBookings += 1;
+      managerBookingMap.set(packageInfo.managerId, current);
+    }
+
+    const managerWiseTotalBookings = Array.from(
+      managerBookingMap.values(),
+    ).sort((a, b) => b.totalBookings - a.totalBookings);
+
+    // 5. Completed Bookings Awaiting Payment
+    const completedBookingsAwaitingPayment = bookingDocuments.filter(
+      (booking) =>
+        booking.status === "completed" &&
+        booking.paymentStatus !== "paid",
+    ).length;
+
+    const totalRevenue = paidPayments.reduce(
+      (sum, payment) => sum + (Number(payment.amount) || 0),
+      0,
+    );
+
+    // 6. Admin Platform-wide Statistics
+    let platformStats = null;
+
+    if (role === "admin") {
+      const [
+        totalCustomers,
+        totalManagers,
+        totalPackages,
+        totalBookings,
+        totalCompletedBookings,
+      ] = await Promise.all([
+        users.countDocuments({ role: "customer" }),
+        users.countDocuments({ role: "manager" }),
+        packages.countDocuments({}),
+        bookings.countDocuments({}),
+        bookings.countDocuments({ status: "completed" }),
+      ]);
+
+      platformStats = {
+        totalCustomers,
+        totalManagers,
+        totalPackages,
+        totalBookings,
+        totalCompletedBookings,
+        totalPaidTransactions: paidPayments.length,
+        totalRevenue,
+      };
+    }
+
+    return res.status(200).json({
+      data: {
+        platformStats,
+        managerWiseTotalBookings,
+        monthlyRevenue,
+        bookingStatusDistribution,
+        popularPackages,
+        completedBookingsAwaitingPayment,
+        totalRevenue,
+      },
+    });
+  } catch (error) {
+    console.error("Dashboard analytics error:", error);
+    return res.status(500).json({
+      message: "Failed to load dashboard analytics",
+    });
+  }
+});
+
 export default router;
