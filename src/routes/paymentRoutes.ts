@@ -1,6 +1,6 @@
 
 import express, { Router } from "express";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Filter } from "mongodb";
 import { db } from "../app/config/db.js";
 import {
   verifyToken,
@@ -9,14 +9,50 @@ import {
 import {
   createCheckoutSession,
   validateTransaction,
+  SSLCommerzSessionError,
   type TransactionValidation,
 } from "../services/sslcommerzService.js";
 
 const router = Router();
 
+// One superseded payment attempt. Every rotation appends here so the
+// complete attempt history of a booking is kept.
+type PaymentAttempt = {
+  tranId: string;
+  status: string;
+  amount: number | null;
+  gatewayUrl: string | null;
+  failureReason: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  rotatedAt: string;
+  paidAt?: string;
+  valId?: string;
+};
+
+type PaymentRecord = {
+  _id?: ObjectId;
+  tranId: string;
+  bookingId: string;
+  customerId: string;
+  amount: number;
+  currency: string;
+  status: string;
+  method?: string;
+  gatewayUrl?: string | null;
+  sessionExpiresAt?: number | null;
+  failureReason?: string | null;
+  attempts?: PaymentAttempt[];
+  createdAt: string;
+  updatedAt: string;
+  valId?: string;
+  paidAt?: string;
+  settledTranId?: string;
+};
+
 const bookings = db.collection("bookings");
 const packages = db.collection("packages");
-const payments = db.collection("payments");
+const payments = db.collection<PaymentRecord>("payments");
 
 const verifyCustomer = verifyRole("customer");
 
@@ -43,6 +79,40 @@ const VALIDATION_REJECTED = new Set([
   "EXPIRED",
   "CANCELLED",
 ]);
+
+// A pending session whose gateway URL is younger than this is served back
+// to the customer as-is: no second gateway call, no second session.
+const SESSION_REUSE_MS = 30 * 60 * 1000;
+
+// One booking owns one payment document (unique bookingId index). The
+// first attempt uses a deterministic id; later attempts only get a new id
+// after the previous one is confirmed failed/cancelled/expired.
+const baseTranId = (bookingId: string) => `cp${bookingId}`;
+const nextTranId = (bookingId: string) =>
+  `cp${bookingId}-${Date.now().toString(36)}`;
+
+type PaymentDoc = PaymentRecord & { _id: ObjectId };
+
+const TERMINAL_STATUSES = ["failed", "cancelled", "expired"];
+
+// Snapshot of the attempt being superseded, kept inside `attempts` so the
+// complete history of a booking's payment attempts survives rotation.
+function attemptSnapshot(payment: PaymentDoc): PaymentAttempt {
+  return {
+    tranId: payment.tranId,
+    status: payment.status,
+    amount: typeof payment.amount === "number" ? payment.amount : null,
+    gatewayUrl:
+      typeof payment.gatewayUrl === "string" ? payment.gatewayUrl : null,
+    failureReason:
+      typeof payment.failureReason === "string" ? payment.failureReason : null,
+    createdAt:
+      typeof payment.createdAt === "string" ? payment.createdAt : null,
+    updatedAt:
+      typeof payment.updatedAt === "string" ? payment.updatedAt : null,
+    rotatedAt: new Date().toISOString(),
+  };
+}
 
 type SettleOutcome =
   | "paid"
@@ -81,11 +151,15 @@ function redirectForResult(
 // Confirms a transaction through the SSLCommerz validation API and settles
 // the payment record atomically. Safe to call repeatedly from the success
 // callback and the IPN: only the first settlement moves the booking to paid.
+// Looks up superseded attempts too, so a late callback for an older
+// tran_id can never be lost after an attempt rotation.
 async function settlePayment(
   tranId: string,
   valId: string | null
 ): Promise<{ outcome: SettleOutcome; bookingId?: string }> {
-  const payment = await payments.findOne({ tranId });
+  const payment = (await payments.findOne({
+    $or: [{ tranId }, { "attempts.tranId": tranId }],
+  })) as PaymentDoc | null;
 
   if (!payment || typeof payment.bookingId !== "string") {
     return { outcome: "invalid" };
@@ -115,15 +189,31 @@ async function settlePayment(
 
   if (!VALIDATION_SUCCEEDED.has(validationStatus)) {
     if (VALIDATION_REJECTED.has(validationStatus)) {
-      await payments.updateOne(
-        { tranId, status: "pending" },
-        {
-          $set: {
-            status: "failed",
-            updatedAt: new Date().toISOString(),
-          },
-        }
-      );
+      const now = new Date().toISOString();
+      const failedStatus =
+        validationStatus === "CANCELLED" || validationStatus === "EXPIRED"
+          ? validationStatus.toLowerCase()
+          : "failed";
+
+      if (payment.tranId === tranId) {
+        // Only the active attempt may change the document status; a late
+        // rejection for a superseded attempt must not clobber it.
+        await payments.updateOne(
+          { tranId, status: "pending" },
+          { $set: { status: failedStatus, updatedAt: now } }
+        );
+      } else {
+        await payments.updateOne(
+          { _id: payment._id, "attempts.tranId": tranId },
+          {
+            $set: {
+              "attempts.$.status": failedStatus,
+              "attempts.$.updatedAt": now,
+            },
+          }
+        );
+      }
+
       return { outcome: "failed", bookingId };
     }
 
@@ -168,8 +258,11 @@ async function settlePayment(
     (typeof validation.card_brand === "string" && validation.card_brand) ||
     (typeof payment.method === "string" ? payment.method : "SSLCommerz");
 
+  // Single atomic guard: a concurrent success/IPN for the same booking
+  // loses this update and is reported as already paid instead of
+  // settling twice.
   const settled = await payments.updateOne(
-    { tranId, status: { $ne: "paid" } },
+    { _id: payment._id, status: { $ne: "paid" } },
     {
       $set: {
         status: "paid",
@@ -177,16 +270,32 @@ async function settlePayment(
         method,
         paidAt: now,
         updatedAt: now,
+        settledTranId: tranId,
       },
     }
   );
 
-  if (settled.modifiedCount === 1) {
-    await bookings.updateOne(
-      { _id: new ObjectId(bookingId), paymentStatus: { $ne: "paid" } },
-      { $set: { paymentStatus: "paid", updatedAt: now } }
+  if (settled.modifiedCount !== 1) {
+    return { outcome: "already-paid", bookingId };
+  }
+
+  if (payment.tranId !== tranId) {
+    await payments.updateOne(
+      { _id: payment._id, "attempts.tranId": tranId },
+      {
+        $set: {
+          "attempts.$.status": "paid",
+          "attempts.$.paidAt": now,
+          "attempts.$.valId": valId,
+        },
+      }
     );
   }
+
+  await bookings.updateOne(
+    { _id: new ObjectId(bookingId), paymentStatus: { $ne: "paid" } },
+    { $set: { paymentStatus: "paid", updatedAt: now } }
+  );
 
   return { outcome: "paid", bookingId };
 }
@@ -289,65 +398,43 @@ router.post(
         });
       }
 
-      const tranId = `cp${bookingId}`;
-      const existingPayment = await payments.findOne({ tranId });
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
-      if (existingPayment) {
-        if (existingPayment.status === "paid") {
-          // Repair a booking whose paid flag was not written after the
-          // payment was already verified.
-          if (booking.paymentStatus !== "paid") {
-            await bookings.updateOne(
-              { _id: booking._id, paymentStatus: { $ne: "paid" } },
-              {
-                $set: {
-                  paymentStatus: "paid",
-                  updatedAt: new Date().toISOString(),
-                },
-              }
-            );
-          }
+      // One payment document per booking (unique bookingId index), so a
+      // retry can never create a second active payment session.
+      let payment = await payments.findOne({ bookingId });
 
-          return res
-            .status(409)
-            .json({ message: "This booking is already paid" });
+      if (payment && payment.status === "paid") {
+        // Repair a booking whose paid flag was not written after the
+        // payment was already verified.
+        if (booking.paymentStatus !== "paid") {
+          await bookings.updateOne(
+            { _id: booking._id, paymentStatus: { $ne: "paid" } },
+            { $set: { paymentStatus: "paid", updatedAt: nowIso } }
+          );
         }
 
-        // Reuse the single payment record for this booking so a retry can
-        // never create a duplicate transaction.
-        const reused = await payments.updateOne(
-          { tranId, status: { $ne: "paid" } },
-          {
-            $set: {
-              status: "pending",
-              amount,
-              currency: "BDT",
-              customerId: req.user!.id,
-              updatedAt: new Date().toISOString(),
-            },
-          }
-        );
+        return res
+          .status(409)
+          .json({ message: "This booking is already paid" });
+      }
 
-        if (reused.matchedCount === 0) {
-          // The payment settled between the lookup above and this update.
-          return res
-            .status(409)
-            .json({ message: "This booking is already paid" });
-        }
-      } else {
-        const now = new Date().toISOString();
-
+      if (!payment) {
         try {
           await payments.insertOne({
-            tranId,
+            tranId: baseTranId(bookingId),
             bookingId,
             customerId: req.user!.id,
             amount,
             currency: "BDT",
             status: "pending",
             method: "SSLCommerz",
-            createdAt: now,
-            updatedAt: now,
+            gatewayUrl: null,
+            sessionExpiresAt: null,
+            attempts: [],
+            createdAt: nowIso,
+            updatedAt: nowIso,
           });
         } catch (error) {
           // Unique index on bookingId/tranId: a concurrent checkout for the
@@ -364,6 +451,91 @@ router.post(
           }
           throw error;
         }
+
+        payment = await payments.findOne({ bookingId });
+      } else if (payment.status === "pending") {
+        const storedUrl =
+          typeof payment.gatewayUrl === "string" ? payment.gatewayUrl : "";
+        const expiresAt =
+          typeof payment.sessionExpiresAt === "number"
+            ? payment.sessionExpiresAt
+            : 0;
+
+        // Closing the browser does not cancel anything: an untouched
+        // pending attempt keeps its session and is served back to the
+        // customer without calling the gateway again.
+        if (storedUrl && expiresAt > nowMs) {
+          const fresh = await payments.findOne(
+            { _id: payment._id },
+            { projection: { status: 1 } }
+          );
+
+          if (fresh?.status === "paid") {
+            return res
+              .status(409)
+              .json({ message: "This booking is already paid" });
+          }
+
+          return res.status(200).json({
+            data: {
+              transactionId: payment.tranId,
+              gatewayUrl: storedUrl,
+            },
+            message: "Existing payment session reused",
+          });
+        }
+
+        // Pending but without a reusable session (the previous gateway
+        // call failed): keep the same tran_id — the gateway answers
+        // idempotently for it, so no second session can appear.
+      } else if (TERMINAL_STATUSES.includes(String(payment.status))) {
+        // Previous attempt is confirmed failed/cancelled/expired: only now
+        // is a new unique tran_id generated, and the old attempt is kept
+        // in history.
+        const rotated = await payments.updateOne(
+          { _id: payment._id, status: { $in: TERMINAL_STATUSES } },
+          {
+            $set: {
+              tranId: nextTranId(bookingId),
+              status: "pending",
+              gatewayUrl: null,
+              sessionExpiresAt: null,
+              amount,
+              currency: "BDT",
+              customerId: req.user!.id,
+              failureReason: null,
+              updatedAt: nowIso,
+            },
+            $push: { attempts: attemptSnapshot(payment) },
+          }
+        );
+
+        if (rotated.matchedCount === 0) {
+          const fresh = await payments.findOne({ bookingId });
+
+          if (fresh?.status === "paid") {
+            return res
+              .status(409)
+              .json({ message: "This booking is already paid" });
+          }
+
+          return res.status(409).json({
+            message: "A payment for this booking is already in progress",
+          });
+        }
+
+        payment = await payments.findOne({ bookingId });
+      } else {
+        // Unknown state: do not touch the gateway.
+        return res.status(409).json({
+          message: "A payment for this booking is already in progress",
+        });
+      }
+
+      if (!payment) {
+        return res.status(409).json({
+          message: "A payment for this booking is already in progress",
+        });
       }
 
       if (!backendUrl) {
@@ -372,8 +544,12 @@ router.post(
           .json({ message: "Server callback URL is not configured" });
       }
 
+      const tranId = payment.tranId;
+
+      let gatewayUrl: string;
+
       try {
-        const gatewayUrl = await createCheckoutSession({
+        gatewayUrl = await createCheckoutSession({
           tranId,
           totalAmount: amount,
           customerName: req.user!.name || "Customer",
@@ -389,40 +565,102 @@ router.post(
           ipnUrl: `${backendUrl}/api/payments/ipn`,
           valueA: bookingId,
         });
-
-        res.status(201).json({
-          data: { transactionId: tranId, gatewayUrl },
-          message: "Checkout session created",
-        });
       } catch (error) {
-        console.error("SSLCommerz checkout initialization failed:", error);
+        const kind =
+          error instanceof SSLCommerzSessionError ? error.kind : "unknown";
+        const reason = error instanceof Error ? error.message : String(error);
 
-        await payments.updateOne(
-          { tranId, status: "pending" },
-          {
-            $set: {
-              status: "failed",
-              updatedAt: new Date().toISOString(),
-            },
-          }
+        if (kind === "rejected") {
+          // The gateway answered and refused: no session exists for this
+          // tran_id, so the attempt is confirmed failed and the next
+          // retry is allowed to generate a new tran_id.
+          console.error("SSLCommerz checkout initialization rejected:", reason);
+
+          await payments.updateOne(
+            { _id: payment._id, tranId, status: "pending" },
+            {
+              $set: {
+                status: "failed",
+                failureReason: reason,
+                updatedAt: new Date().toISOString(),
+              },
+            }
+          );
+
+          return res.status(502).json({
+            message:
+              "The payment gateway rejected this payment session. Please try again.",
+          });
+        }
+
+        // Gateway status unknown (timeout / HTTP 5xx / non-JSON). The
+        // pending attempt and its tran_id are kept untouched so a retry
+        // can never open a second session for this booking.
+        console.error(
+          "SSLCommerz checkout initialization failed, gateway status unknown:",
+          reason
         );
 
-        res.status(502).json({
-          message: "Could not initialize the payment session. Please try again.",
+        return res.status(502).json({
+          message:
+            "The payment gateway status is unknown, so no new session was created. Please retry in a moment.",
         });
       }
+
+      const stored = await payments.updateOne(
+        { _id: payment._id, tranId, status: { $ne: "paid" } },
+        {
+          $set: {
+            gatewayUrl,
+            sessionExpiresAt: Date.now() + SESSION_REUSE_MS,
+            amount,
+            currency: "BDT",
+            customerId: req.user!.id,
+            updatedAt: new Date().toISOString(),
+          },
+        }
+      );
+
+      if (stored.matchedCount === 0) {
+        // The payment settled while the session was being created.
+        return res
+          .status(409)
+          .json({ message: "This booking is already paid" });
+      }
+
+      res.status(201).json({
+        data: { transactionId: tranId, gatewayUrl },
+        message: "Checkout session created",
+      });
     } catch (error) {
       next(error);
     }
   }
 );
 
-// GET: SSLCommerz success callback (browser redirect). The payment is only
-// recorded after server-side validation — the redirect itself proves nothing.
-router.get("/success", async (req, res, next) => {
+// SSLCommerz delivers the browser callbacks either as a GET redirect or
+// as an auto-submitted POST form, so both methods are accepted and the
+// payload is read from query or body.
+const callbackParser = express.urlencoded({ extended: true });
+
+const callbackValue = (
+  req: express.Request,
+  key: string
+): string | undefined =>
+  getId(req.query[key]) ??
+  getId((req.body as Record<string, unknown> | undefined)?.[key]);
+
+// SSLCommerz success callback (browser redirect). The payment is only
+// recorded after server-side validation — the redirect itself proves
+// nothing.
+const successCallback = async (
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) => {
   try {
-    const valId = getId(req.query.val_id);
-    const tranId = getId(req.query.tran_id);
+    const valId = callbackValue(req, "val_id");
+    const tranId = callbackValue(req, "tran_id");
 
     if (!tranId || !valId) {
       return redirectForResult(res, "invalid");
@@ -434,74 +672,70 @@ router.get("/success", async (req, res, next) => {
   } catch (error) {
     next(error);
   }
-});
+};
 
-// GET: SSLCommerz fail callback. Never marks a payment as paid; a later
-// verified success or IPN can still settle it.
-router.get("/fail", async (req, res, next) => {
-  try {
-    const tranId = getId(req.query.tran_id);
-    let bookingId: string | undefined;
+router.get("/success", callbackParser, successCallback);
+router.post("/success", callbackParser, successCallback);
 
-    if (tranId) {
-      const payment = await payments.findOne(
-        { tranId },
-        { projection: { bookingId: 1 } }
-      );
-      bookingId =
-        payment && typeof payment.bookingId === "string"
-          ? payment.bookingId
-          : undefined;
+// SSLCommerz fail/cancel callback. Never marks a payment as paid; a later
+// verified success or IPN can still settle it. If the gateway attached a
+// val_id it is verified first, so a fail/cancel redirect can never bury a
+// payment that actually went through.
+function terminalCallback(status: "failed" | "cancelled", result: string) {
+  return async (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    try {
+      const tranId = callbackValue(req, "tran_id");
+      const valId = callbackValue(req, "val_id");
+      let bookingId: string | undefined;
 
-      await payments.updateOne(
-        { tranId, status: "pending" },
-        {
-          $set: {
-            status: "failed",
-            updatedAt: new Date().toISOString(),
-          },
+      if (tranId && valId) {
+        const verified = await settlePayment(tranId, valId);
+
+        if (
+          verified.outcome === "paid" ||
+          verified.outcome === "already-paid"
+        ) {
+          return redirectForResult(res, "paid", verified.bookingId);
         }
-      );
+
+        bookingId = verified.bookingId;
+      }
+
+      if (tranId) {
+        const payment = await payments.findOne(
+          { tranId },
+          { projection: { bookingId: 1 } }
+        );
+        bookingId =
+          bookingId ??
+          (payment && typeof payment.bookingId === "string"
+            ? payment.bookingId
+            : undefined);
+
+        await payments.updateOne(
+          { tranId, status: "pending" },
+          { $set: { status, updatedAt: new Date().toISOString() } }
+        );
+      }
+
+      return redirectForResult(res, result, bookingId);
+    } catch (error) {
+      next(error);
     }
+  };
+}
 
-    return redirectForResult(res, "failed", bookingId);
-  } catch (error) {
-    next(error);
-  }
-});
+const failCallback = terminalCallback("failed", "failed");
+const cancelCallback = terminalCallback("cancelled", "cancelled");
 
-// GET: SSLCommerz cancel callback. Never marks a payment as paid.
-router.get("/cancel", async (req, res, next) => {
-  try {
-    const tranId = getId(req.query.tran_id);
-    let bookingId: string | undefined;
-
-    if (tranId) {
-      const payment = await payments.findOne(
-        { tranId },
-        { projection: { bookingId: 1 } }
-      );
-      bookingId =
-        payment && typeof payment.bookingId === "string"
-          ? payment.bookingId
-          : undefined;
-
-      await payments.updateOne(
-        { tranId, status: "pending" },
-        {
-          $set: {
-            status: "cancelled",
-            updatedAt: new Date().toISOString(),
-          },
-        }
-      );
-    }
-
-    return redirectForResult(res, "cancelled", bookingId);
-  } catch (error) {
-    next(error);
-  }
-});
+router.get("/fail", callbackParser, failCallback);
+router.post("/fail", callbackParser, failCallback);
+router.get("/cancel", callbackParser, cancelCallback);
+router.post("/cancel", callbackParser, cancelCallback);
 
 // POST: SSLCommerz IPN (server to server). The payload is re-verified
 // through the validation API before anything is marked as paid.

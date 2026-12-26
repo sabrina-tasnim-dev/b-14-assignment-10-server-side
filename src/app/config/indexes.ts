@@ -26,6 +26,8 @@ await db.collection("jwks").createIndex(
   // transaction id
   await db.collection("payments").createIndex({ tranId: 1 }, { unique: true });
   await db.collection("payments").createIndex({ bookingId: 1 }, { unique: true });
+  // Late success/IPN callbacks may reference a superseded attempt.
+  await db.collection("payments").createIndex({ "attempts.tranId": 1 });
   await db
     .collection("payments")
     .createIndex({ customerId: 1, createdAt: -1 });

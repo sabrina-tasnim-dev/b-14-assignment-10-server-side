@@ -25,6 +25,21 @@ export type CheckoutSessionInput = {
   valueA: string;
 };
 
+// Raised when the gateway call for a checkout session does not produce a
+// usable session. `kind` separates an explicit gateway rejection (the
+// session was NOT created, so a new tran_id is safe) from an unknown
+// outcome (timeout, HTTP 5xx, non-JSON body — the session may or may not
+// exist, so the caller must NOT risk creating a second session).
+export class SSLCommerzSessionError extends Error {
+  readonly kind: "rejected" | "unknown";
+
+  constructor(message: string, kind: "rejected" | "unknown") {
+    super(message);
+    this.name = "SSLCommerzSessionError";
+    this.kind = kind;
+  }
+}
+
 export type TransactionValidation = {
   status?: string;
   tran_id?: string;
@@ -77,27 +92,53 @@ export async function createCheckoutSession(
     value_a: input.valueA,
   });
 
-  const response = await fetch(SESSION_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
+  let response: Response;
 
-  if (!response.ok) {
-    throw new Error(
-      `SSLCommerz session request failed with status ${response.status}`
+  try {
+    response = await fetch(SESSION_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+    });
+  } catch (error) {
+    // No answer from the gateway: outcome unknown.
+    throw new SSLCommerzSessionError(
+      `SSLCommerz session request failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      "unknown"
     );
   }
 
-  const result = (await response.json()) as {
+  if (!response.ok) {
+    // 5xx means the gateway did not confirm anything. 4xx is an explicit
+    // rejection of this request, so no session was created.
+    const kind = response.status >= 500 ? "unknown" : "rejected";
+    throw new SSLCommerzSessionError(
+      `SSLCommerz session request failed with status ${response.status}`,
+      kind
+    );
+  }
+
+  let result: {
     status?: string;
     GatewayPageURL?: string;
     failedreason?: string;
   };
 
+  try {
+    result = (await response.json()) as typeof result;
+  } catch {
+    throw new SSLCommerzSessionError(
+      "SSLCommerz returned a non-JSON response",
+      "unknown"
+    );
+  }
+
   if (result.status !== "SUCCESS" || !result.GatewayPageURL) {
-    throw new Error(
-      result.failedreason || "SSLCommerz session creation failed"
+    throw new SSLCommerzSessionError(
+      result.failedreason || "SSLCommerz session creation failed",
+      "rejected"
     );
   }
 
